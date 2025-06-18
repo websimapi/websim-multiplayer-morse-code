@@ -63,7 +63,10 @@
       };
 
       const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-      let isPlaying = false; // Prevents overlapping transmissions
+      
+      // Transmission queue and state
+      const transmissionQueue = [];
+      let isTransmitting = false;
 
       function playSignal(signal, isLocal = false) {
         if (audioCtx.state === 'suspended') {
@@ -92,18 +95,31 @@
         osc.stop(startTime + dur);
       }
       
-      async function playAndSend(morseString) {
-        if(isPlaying) return;
-        isPlaying = true;
-        
-        nextSignalTime = audioCtx.currentTime; // Reset timing for local playback
+      async function processTransmissionQueue() {
+        if (isTransmitting || transmissionQueue.length === 0) return;
+        isTransmitting = true;
 
-        for (const signal of morseString) {
-          playSignal(signal, true);
-          room.send({ type: 'signal', signal });
-          await sleep((signal === '·' ? DOT_DURATION : DASH_DURATION + SYMBOL_GAP) * 1000);
+        nextSignalTime = audioCtx.currentTime;
+
+        while (transmissionQueue.length > 0) {
+          const char = transmissionQueue.shift();
+          const morse = MORSE_CODE_MAP[char];
+
+          if (char === ' ') {
+            room.send({ type: 'signal', signal: '/' });
+            await sleep(WORD_GAP * 1000);
+          } else if (morse) {
+            for (const signal of morse) {
+              playSignal(signal, true);
+              room.send({ type: 'signal', signal });
+              const signalDuration = (signal === '·' ? DOT_DURATION : DASH_DURATION);
+              await sleep((signalDuration + SYMBOL_GAP) * 1000);
+            }
+            // Gap between characters
+            await sleep((CHAR_GAP - SYMBOL_GAP) * 1000);
+          }
         }
-        isPlaying = false;
+        isTransmitting = false;
       }
 
       // Initialize the connection
@@ -167,7 +183,7 @@
               if (timers[from]) clearTimeout(timers[from]);
               
               if (signal === '/') {
-                  codes[from] += '   '; // Add visual space for word gap
+                  codes[from] += ' '; // Use a single space for word gap, more would be too much
               } else {
                   codes[from] += signal;
               }
@@ -189,18 +205,20 @@
       // Handle text input
       const textInput = document.getElementById('text-input');
       textInput.addEventListener('input', (e) => {
-        const char = e.target.value.slice(-1).toUpperCase();
-        const morse = MORSE_CODE_MAP[char];
-        
-        if (morse) {
-          if (char === ' ') {
-             room.send({ type: 'signal', signal: '/' });
-          } else {
-            playAndSend(morse);
+        const typedText = e.target.value;
+        if (!typedText) return;
+
+        // Add all valid typed characters to the queue
+        for (const char of typedText.toUpperCase()) {
+          if (MORSE_CODE_MAP[char]) {
+            transmissionQueue.push(char);
           }
         }
         
-        // Keep the input clear to allow re-typing the same character
+        // Start transmitting if not already doing so
+        processTransmissionQueue();
+
+        // Clear input to allow typing more characters
         e.target.value = '';
       });
     })();
