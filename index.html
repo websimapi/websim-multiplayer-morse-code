@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Multiplayer Morse Code</title>
+  <style>
+    body { font-family: sans-serif; margin: 20px; }
+    /* audio enable button styling */
+    #audio-enable-container { margin-bottom: 15px; }
+    #audio-enable-container button { padding: 6px 12px; font-size: 14px; }
+    /* Updated user list styling */
+    #morse-container .user-wrapper { display: flex; align-items: center; margin-bottom: 10px; }
+    #morse-container .user-wrapper img { width: 24px; height: 24px; border-radius: 50%; margin-right: 8px; }
+    #morse-container .user-wrapper strong { margin-right: 5px; }
+    #morse-container .user-wrapper.self strong { color: #007bff; }
+    kbd { background: #eee; padding: 2px 4px; border-radius: 3px; }
+    #text-input { font-size: 16px; padding: 8px; width: 90%; max-width: 500px; margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <div id="audio-enable-container">
+    <button id="enable-audio">Enable Audio</button>
+  </div>
+  <h1>Multiplayer Morse Code</h1>
+  <p>Type in the box below. Your text will be converted to Morse code and sent in real time.</p>
+  <input type="text" id="text-input" placeholder="Type your message here..." autocomplete="off">
+  <div id="morse-container"></div>
+
+  <script type="module">
+    (async () => {
+      // Audio setup for Morse code signals
+      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      // allow remote beeps: resume audio from a user gesture
+      const enableBtn = document.getElementById('enable-audio');
+      if (audioCtx.state !== 'suspended') {
+        enableBtn.style.display = 'none';
+      }
+      enableBtn.addEventListener('click', async () => {
+        await audioCtx.resume();
+        enableBtn.style.display = 'none';
+      });
+
+      // Morse Code Timing and constants
+      const DOT_DURATION = 0.08; // Base time unit (seconds)
+      const DASH_DURATION = DOT_DURATION * 3;
+      const SYMBOL_GAP = DOT_DURATION; // Gap between signals in a character
+      const CHAR_GAP = DOT_DURATION * 3; // Gap between characters
+      const WORD_GAP = DOT_DURATION * 7; // Gap between words
+      const RAMP_TIME = 0.005; // Audio envelope ramp to prevent clicks
+      const TONE_FREQUENCY = 600; // Tone frequency in Hz
+      let nextSignalTime = 0;
+
+      const MORSE_CODE_MAP = {
+        'A': '·−',   'B': '−···', 'C': '−·−·', 'D': '−··',  'E': '·',
+        'F': '··−·', 'G': '−−·',  'H': '····', 'I': '··',   'J': '·−−−',
+        'K': '−·−',  'L': '·−··', 'M': '−−',   'N': '−·',   'O': '−−−',
+        'P': '·−−·', 'Q': '−−·−', 'R': '·−·',  'S': '···',  'T': '−',
+        'U': '··−',  'V': '···−', 'W': '·−−',  'X': '−··−', 'Y': '−·−−',
+        'Z': '−−··',
+        '1': '·−−−−', '2': '··−−−', '3': '···−−', '4': '····−', '5': '·····',
+        '6': '−····', '7': '−−···', '8': '−−−··', '9': '−−−−·', '0': '−−−−−',
+        ' ': '/' // Word separator
+      };
+
+      const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+      let isPlaying = false; // Prevents overlapping transmissions
+
+      function playSignal(signal, isLocal = false) {
+        if (audioCtx.state === 'suspended') {
+            audioCtx.resume();
+        }
+        const now = audioCtx.currentTime;
+        const dur = signal === '·' ? DOT_DURATION : DASH_DURATION;
+        const startTime = Math.max(nextSignalTime, now);
+        
+        if (isLocal) {
+            nextSignalTime = startTime + dur + SYMBOL_GAP;
+        }
+
+        const osc = audioCtx.createOscillator();
+        const gainNode = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(TONE_FREQUENCY, startTime);
+
+        gainNode.gain.setValueAtTime(0, startTime);
+        gainNode.gain.linearRampToValueAtTime(0.2, startTime + RAMP_TIME);
+        gainNode.gain.setValueAtTime(0.2, startTime + dur - RAMP_TIME);
+        gainNode.gain.linearRampToValueAtTime(0, startTime + dur);
+
+        osc.connect(gainNode).connect(audioCtx.destination);
+        osc.start(startTime);
+        osc.stop(startTime + dur);
+      }
+      
+      async function playAndSend(morseString) {
+        if(isPlaying) return;
+        isPlaying = true;
+        
+        nextSignalTime = audioCtx.currentTime; // Reset timing for local playback
+
+        for (const signal of morseString) {
+          playSignal(signal, true);
+          room.send({ type: 'signal', signal });
+          await sleep((signal === '·' ? DOT_DURATION : DASH_DURATION + SYMBOL_GAP) * 1000);
+        }
+        isPlaying = false;
+      }
+
+      // Initialize the connection
+      const room = new WebsimSocket();
+      await room.initialize();
+
+      const container = document.getElementById('morse-container');
+      const elements = {};  // clientId -> span element
+      const codes = {};     // clientId -> accumulated code string
+      const timers = {};    // clientId -> setTimeout ID for clearing text
+
+      // Helper to add a user to the UI
+      function addClient(id) {
+        if (elements[id]) return;
+        const { username, avatarUrl } = room.peers[id];
+        const wrapper = document.createElement('div');
+        wrapper.id = 'user-' + id;
+        wrapper.className = 'user-wrapper';
+        if (id === room.clientId) wrapper.classList.add('self');
+        const avatar = document.createElement('img');
+        avatar.src = avatarUrl;
+        avatar.alt = username;
+        avatar.title = username;
+        const title = document.createElement('strong');
+        title.textContent = username + ':';
+        const codeSpan = document.createElement('span');
+        wrapper.append(avatar, title, codeSpan);
+        container.append(wrapper);
+        elements[id] = codeSpan;
+        codes[id] = '';
+      }
+
+      // Helper to remove a user from the UI
+      function removeClient(id) {
+        const wrapper = document.getElementById('user-' + id);
+        if (wrapper) wrapper.remove();
+        delete elements[id];
+        delete codes[id];
+        if (timers[id]) clearTimeout(timers[id]);
+        delete timers[id];
+      }
+
+      // Populate existing peers
+      Object.keys(room.peers).forEach(addClient);
+
+      // Handle incoming events
+      room.onmessage = (event) => {
+        const data = event.data;
+        switch (data.type) {
+          case 'connected':
+            addClient(data.clientId);
+            break;
+          case 'disconnected':
+            removeClient(data.clientId);
+            break;
+          case 'signal': {
+            const from = data.clientId;
+            const signal = data.signal;
+            
+            if (elements[from]) {
+              if (timers[from]) clearTimeout(timers[from]);
+              
+              if (signal === '/') {
+                  codes[from] += '   '; // Add visual space for word gap
+              } else {
+                  codes[from] += signal;
+              }
+              elements[from].textContent = codes[from];
+              
+              timers[from] = setTimeout(() => {
+                  codes[from] = '';
+                  if (elements[from]) elements[from].textContent = '';
+              }, 5000); // Clear after 5 seconds of inactivity
+            }
+            if (from !== room.clientId) {
+              if (signal !== '/') playSignal(signal);
+            }
+            break;
+          }
+        }
+      };
+
+      // Handle text input
+      const textInput = document.getElementById('text-input');
+      textInput.addEventListener('input', (e) => {
+        const char = e.target.value.slice(-1).toUpperCase();
+        const morse = MORSE_CODE_MAP[char];
+        
+        if (morse) {
+          if (char === ' ') {
+             room.send({ type: 'signal', signal: '/' });
+          } else {
+            playAndSend(morse);
+          }
+        }
+        
+        // Keep the input clear to allow re-typing the same character
+        e.target.value = '';
+      });
+    })();
+  </script>
+<script defer src="https://static.cloudflareinsights.com/beacon.min.js/v8c78df7c7c0f484497ecbca7046644da1771523124516" integrity="sha512-8DS7rgIrAmghBFwoOTujcf6D9rXvH8xm8JQ1Ja01h9QX8EzXldiszufYa4IFfKdLUKTTrnSFXLDkUEOTrZQ8Qg==" data-cf-beacon='{"version":"2024.11.0","token":"4c6229722a6346bc8eb5cb0e5eae5d41","server_timing":{"name":{"cfCacheStatus":true,"cfEdge":true,"cfExtPri":true,"cfL4":true,"cfOrigin":true,"cfSpeedBrain":true},"location_startswith":null}}' crossorigin="anonymous"></script>
+</body>
+</html>
